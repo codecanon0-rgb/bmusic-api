@@ -53,10 +53,19 @@ def decrypt_jiosaavn_url(enc_url):
         enc_bytes = base64.b64decode(enc_url)
         cipher = DES.new(DES_KEY, DES.MODE_ECB)
         dec = cipher.decrypt(enc_bytes)
+
+        pad = dec[-1]
+        if 1 <= pad <= 8:
+            dec = dec[:-pad]
+
         text = dec.decode("utf-8", errors="ignore")
-        m = re.search(r"https?://[^\s\"']+", text)
+        m = re.search(r"https?://[^\x00-\x1f\s\"']+", text)
         if m:
-            return m.group(0)
+            url = m.group(0)
+            if "?" not in url:
+                url = url.replace("_96.mp4", "_320.mp4")
+                url = url.replace("_48.mp4", "_320.mp4")
+            return url
     except Exception as e:
         print("DES error:", e)
     return ""
@@ -90,7 +99,6 @@ def saavn_search(query, limit=20):
     results = data.get("results") or []
     songs = []
     for item in results:
-        # IMPORTANT: 'id' token pehle lo, 'songid' fallback
         vid = str(item.get("id") or item.get("songid") or "")
         if not vid:
             continue
@@ -193,8 +201,7 @@ def try_saavndev(song_id):
             arr = j.get("data") or []
             if arr:
                 info = arr[0]
-                downloads = info.get("downloadUrl") or []
-                url = pick_download_url(downloads)
+                url = pick_download_url(info.get("downloadUrl"))
                 if not url:
                     enc = (info.get("moreInfo") or {}).get("encryptedMediaUrl") or ""
                     url = decrypt_jiosaavn_url(enc)
@@ -284,7 +291,7 @@ def saavn_get_stream(song_id):
 
 @app.route("/")
 def home():
-    return jsonify({"status": "BinduMusic JioSaavn Fixed v4"})
+    return jsonify({"status": "BinduMusic JioSaavn Fixed v5"})
 
 
 @app.route("/search")
