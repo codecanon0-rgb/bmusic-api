@@ -1,203 +1,198 @@
 import os
+import re
+import html
+import time
 import requests
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-from ytmusicapi import YTMusic
-import yt_dlp
 
 app = Flask(__name__)
 CORS(app)
 
-yt = YTMusic()  # Search/charts ke liye login ki zaroorat nahi
-
-# Piped / Invidious public instances (fallback ke liye)
-PIPED_INSTANCES = [
-    "https://pipedapi.kavin.rocks",
-    "https://pipedapi.adminforge.de",
-    "https://pipedapi.reallyaweso.me",
-    "https://api.piped.private.coffee",
-]
-
-INVIDIOUS_INSTANCES = [
-    "https://inv.nadeko.net",
-    "https://invidious.nerdvpn.de",
-    "https://yewtu.be",
-    "https://iv.melmac.space",
-]
-
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Referer": "https://www.jiosaavn.com/",
+    "Origin": "https://www.jiosaavn.com"
 }
+
+CACHE = {}
+CACHE_TTL = 1800  # 30 min
+
+
+def clean_text(s):
+    if not s:
+        return ""
+    s = html.unescape(s)
+    s = re.sub(r"<[^>]+>", "", s)
+    return s.strip()
+
+
+def format_duration(sec):
+    try:
+        sec = int(float(sec))
+        m = sec // 60
+        s = sec % 60
+        return f"{m}:{s:02d}"
+    except Exception:
+        return "0:00"
+
+
+def hi_res_image(url):
+    if not url:
+        return ""
+    return url.replace("50x50", "500x500").replace("150x150", "500x500")
+
+
+def saavn_search(query, limit=20):
+    url = "https://www.jiosaavn.com/api.php"
+    params = {
+        "__call": "search.getResults",
+        "_format": "json",
+        "_marker": "0",
+        "api_version": "4",
+        "ctx": "web6dot0",
+        "q": query,
+        "n": limit,
+        "p": "1"
+    }
+    r = requests.get(url, params=params, headers=HEADERS, timeout=15)
+    r.raise_for_status()
+    data = r.json()
+    results = data.get("results") or []
+    songs = []
+    for item in results:
+        vid = str(item.get("id") or "")
+        if not vid:
+            continue
+        title = clean_text(item.get("title") or item.get("song") or "Unknown")
+        subtitle = clean_text(item.get("subtitle") or item.get("primary_artists") or "")
+        if not subtitle:
+            # fallback from more_info
+            mi = item.get("more_info") or {}
+            amap = mi.get("artistMap") or {}
+            artists = amap.get("primary_artists") or []
+            if artists:
+                subtitle = ", ".join([clean_text(a.get("name")) for a in artists if a.get("name")])
+        image = hi_res_image(item.get("image") or "")
+        mi = item.get("more_info") or {}
+        dur = format_duration(mi.get("duration") or item.get("duration") or 0)
+        songs.append({
+            "videoId": vid,
+            "title": title,
+            "artist": subtitle or "Unknown Artist",
+            "thumbnail": image,
+            "duration": dur
+        })
+    return songs
+
+
+def saavn_get_stream(song_id):
+    now = time.time()
+    if song_id in CACHE and CACHE[song_id][1] > now:
+        return CACHE[song_id][0]
+
+    # 1) Direct JioSaavn song.getDetails
+    try:
+        url = "https://www.jiosaavn.com/api.php"
+        params = {
+            "__call": "song.getDetails",
+            "_format": "json",
+            "_marker": "0",
+            "api_version": "4",
+            "ctx": "web6dot0",
+            "pids": song_id
+        }
+        r = requests.get(url, params=params, headers=HEADERS, timeout=15)
+        r.raise_for_status()
+        data = r.json()
+        songs_map = data.get("songs") or {}
+        info = songs_map.get(song_id) or (list(songs_map.values())[0] if songs_map else None)
+        if info:
+            dl = info.get("downloadUrl") or []
+            # downloadUrl is usually list of URLs [96, 160, 320]
+            stream_url = ""
+            if isinstance(dl, list) and dl:
+                stream_url = dl[-1]
+            elif isinstance(dl, str):
+                stream_url = dl
+
+            if not stream_url:
+                # sometimes inside more_info or download_urls
+                mi = info.get("more_info") or {}
+                dl2 = mi.get("download_url") or mi.get("downloadUrl")
+                if isinstance(dl2, list) and dl2:
+                    stream_url = dl2[-1]
+
+            if stream_url:
+                res = {
+                    "streamUrl": stream_url,
+                    "title": clean_text(info.get("title") or ""),
+                    "artist": clean_text(info.get("subtitle") or "JioSaavn"),
+                    "thumbnail": hi_res_image(info.get("image") or "")
+                }
+                CACHE[song_id] = (res, now + CACHE_TTL)
+                return res
+    except Exception as e:
+        print("JioSaavn direct failed:", e)
+
+    # 2) Fallback: saavn.dev public API
+    try:
+        r = requests.get(f"https://saavn.dev/api/songs/{song_id}", headers=HEADERS, timeout=15)
+        if r.status_code == 200:
+            j = r.json()
+            arr = j.get("data") or []
+            if arr:
+                info = arr[0]
+                downloads = info.get("downloadUrl") or []
+                stream_url = ""
+                # Prefer 320kbps
+                for d in downloads:
+                    q = (d.get("quality") or "").lower()
+                    if "320" in q:
+                        stream_url = d.get("url") or d.get("link") or ""
+                        break
+                if not stream_url and downloads:
+                    stream_url = downloads[-1].get("url") or downloads[-1].get("link") or ""
+                if stream_url:
+                    res = {
+                        "streamUrl": stream_url,
+                        "title": clean_text(info.get("name") or ""),
+                        "artist": clean_text(info.get("artists", {}).get("primary", [{}])[0].get("name") or "JioSaavn"),
+                        "thumbnail": hi_res_image((info.get("image") or [{}])[-1].get("url") or "")
+                    }
+                    CACHE[song_id] = (res, now + CACHE_TTL)
+                    return res
+    except Exception as e:
+        print("saavn.dev fallback failed:", e)
+
+    return None
 
 
 @app.route("/")
 def home():
-    return jsonify({"status": "BMusic API running"})
+    return jsonify({"status": "BinduMusic API (JioSaavn) running"})
 
 
 @app.route("/search")
 def search():
-    q = request.args.get("q", "")
+    q = request.args.get("q", "").strip()
     if not q:
         return jsonify([])
     try:
-        results = yt.search(q, filter="songs")
-        songs = []
-        for r in results[:20]:
-            if r.get("videoId"):
-                artists = ", ".join([a.get("name", "") for a in r.get("artists", [])])
-                thumbs = r.get("thumbnails", [])
-                thumb_url = thumbs[-1].get("url", "") if thumbs else ""
-                songs.append({
-                    "videoId": r["videoId"],
-                    "title": r.get("title", "Unknown"),
-                    "artist": artists or r.get("album", {}).get("name", "Unknown"),
-                    "thumbnail": thumb_url,
-                    "duration": r.get("duration", "")
-                })
+        songs = saavn_search(q, 20)
         return jsonify(songs)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
 
-def get_stream_from_ytdlp(video_id):
-    """Try multiple yt-dlp player clients."""
-    client_sets = [
-        ["android_vr"],
-        ["tv"],
-        ["ios"],
-        ["web_safari"],
-        ["mweb"],
-        ["android", "web"],
-    ]
-    for clients in client_sets:
-        try:
-            ydl_opts = {
-                "format": "bestaudio[ext=m4a]/bestaudio/best",
-                "quiet": True,
-                "no_warnings": True,
-                "noplaylist": True,
-                "skip_download": True,
-                "socket_timeout": 15,
-                "http_headers": HEADERS,
-                "extractor_args": {
-                    "youtube": {
-                        "player_client": clients
-                    }
-                }
-            }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(
-                    f"https://www.youtube.com/watch?v={video_id}",
-                    download=False
-                )
-                if info and info.get("url"):
-                    return {
-                        "streamUrl": info["url"],
-                        "title": info.get("title", ""),
-                        "artist": info.get("artist", ""),
-                        "thumbnail": info.get("thumbnail", "")
-                    }
-        except Exception as e:
-            print(f"yt-dlp client {clients} failed: {e}")
-            continue
-    return None
-
-
-def get_stream_from_piped(video_id):
-    """Fallback 1: Piped API."""
-    for base in PIPED_INSTANCES:
-        try:
-            r = requests.get(f"{base}/streams/{video_id}", headers=HEADERS, timeout=12)
-            if r.status_code != 200:
-                continue
-            data = r.json()
-            audio_streams = data.get("audioStreams") or []
-            if not audio_streams:
-                continue
-            # Prefer m4a/mp4 audio, highest bitrate
-            def score(a):
-                mime = (a.get("mimeType") or "").lower()
-                bitrate = a.get("bitrate") or 0
-                return (1 if "mp4" in mime else 0, bitrate)
-
-            audio_streams.sort(key=score, reverse=True)
-            url = audio_streams[0].get("url")
-            if url:
-                return {
-                    "streamUrl": url,
-                    "title": data.get("title", ""),
-                    "artist": data.get("uploader", ""),
-                    "thumbnail": data.get("thumbnailUrl", "")
-                }
-        except Exception as e:
-            print(f"Piped {base} failed: {e}")
-            continue
-    return None
-
-
-def get_stream_from_invidious(video_id):
-    """Fallback 2: Invidious API (with local proxy so audio URL works from phone)."""
-    for base in INVIDIOUS_INSTANCES:
-        try:
-            r = requests.get(f"{base}/api/v1/videos/{video_id}", headers=HEADERS, timeout=12)
-            if r.status_code != 200:
-                continue
-            data = r.json()
-            formats = data.get("adaptiveFormats") or []
-            audio_formats = [f for f in formats if (f.get("type") or "").startswith("audio/")]
-            if not audio_formats:
-                continue
-
-            # Prefer audio/mp4 (m4a) highest bitrate
-            audio_formats.sort(
-                key=lambda f: (
-                    1 if "mp4" in (f.get("type") or "").lower() else 0,
-                    int(f.get("bitrate") or 0)
-                ),
-                reverse=True
-            )
-            url = audio_formats[0].get("url")
-            if not url:
-                continue
-            # Proxy through invidious so IP lock doesn't block phone
-            sep = "&" if "?" in url else "?"
-            proxied = url + sep + "local=true"
-            return {
-                "streamUrl": proxied,
-                "title": data.get("title", ""),
-                "artist": data.get("author", ""),
-                "thumbnail": ""
-            }
-        except Exception as e:
-            print(f"Invidious {base} failed: {e}")
-            continue
-    return None
-
-
-@app.route("/stream/<video_id>")
-def stream(video_id):
-    errors = []
-
-    # 1. Try yt-dlp
-    res = get_stream_from_ytdlp(video_id)
-    if res:
-        return jsonify(res)
-
-    # 2. Try Piped
-    res = get_stream_from_piped(video_id)
-    if res:
-        return jsonify(res)
-
-    # 3. Try Invidious
-    res = get_stream_from_invidious(video_id)
-    if res:
-        return jsonify(res)
-
-    return jsonify({
-        "error": "Stream nahi mila. YouTube ne block kiya ya fallback servers busy hain. Thodi der baad try karein."
-    }), 200
+@app.route("/stream/<song_id>")
+def stream(song_id):
+    res = saavn_get_stream(song_id)
+    if not res:
+        return jsonify({"error": "Audio stream nahi mila, dusra song try karein."}), 200
+    return jsonify(res)
 
 
 if __name__ == "__main__":
